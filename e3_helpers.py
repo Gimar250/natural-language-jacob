@@ -305,28 +305,51 @@ def build_ids(df, split_arr, token2ix, tag):
 
 
 class TextCNN(nn.Module):
-    """CNN 1D sobre embeddings; pooling max o por atención."""
+    """CNN 1D sobre embeddings; pooling max o por atención.
+
+    Atención (D2), tipo *hierarchical attention* (Yang et al., 2016) sobre las
+    salidas de la convolución h_i:
+        u_i = tanh(W h_i + b)          W: matriz (F x F) aprendible
+        s_i = w^T u_i                  w: vector de contexto aprendible
+        a_i = softmax(s_i)             solo sobre posiciones que no son padding
+        h   = sum_i a_i h_i
+    Corrección de la entrega final: la versión entregada en E3 sumaba las
+    componentes de tanh(W h_i) en lugar de proyectarlas con un vector de
+    contexto aprendible w, y el softmax incluía el padding."""
 
     def __init__(self, n_tokens, dim, filters, kernel, dropout, attention=False):
         super().__init__()
+        self.kernel = kernel
         self.embed = nn.Embedding(n_tokens, dim, padding_idx=0)
         self.conv = nn.Conv1d(dim, filters, kernel)
         if attention:
-            self.u = nn.Linear(filters, filters)
+            self.u = nn.Linear(filters, filters)          # W y b
+            self.w = nn.Linear(filters, 1, bias=False)    # vector de contexto w
         self.dropout = nn.Dropout(dropout)
         self.head = nn.Linear(filters, 1)
 
+    def attention_weights(self, x):
+        """Pesos de atención a_i (B, L-k+1) y salidas de la convolución."""
+        h = F.relu(self.conv(self.embed(x).transpose(1, 2)))   # (B, F, L')
+        ht = h.transpose(1, 2)                                  # (B, L', F)
+        s = self.w(torch.tanh(self.u(ht))).squeeze(2)           # (B, L')
+        # padding = los ceros finales (un OOV a mitad de reseña tambien vale 0,
+        # pero su ventana sigue siendo texto real). La ventana i es valida si
+        # queda algun token no nulo en la posicion i o despues.
+        nz = (x != 0).int()
+        valid = torch.flip(torch.cummax(torch.flip(nz, [1]), 1).values, [1]).bool()
+        valid = valid[:, :ht.shape[1]].clone()
+        valid[~valid.any(1), 0] = True       # reseña vacia: primera posicion
+        a = F.softmax(s.masked_fill(~valid, float("-inf")), dim=1)
+        return a, ht
+
     def forward(self, x):
-        h = self.embed(x).transpose(1, 2)          # (B, dim, L)
-        h = F.relu(self.conv(h))                  # (B, filters, L-k+1)
         if hasattr(self, "u"):
-            ht = h.transpose(1, 2)                # (B, L', filters)
-            s = torch.tanh(self.u(ht)).sum(2)     # (B, L')
-            a = F.softmax(s, dim=1)               # (B, L')
-            h = (ht * a.unsqueeze(2)).sum(1)      # (B, filters)
+            a, ht = self.attention_weights(x)
+            h = (ht * a.unsqueeze(2)).sum(1)                    # (B, F)
         else:
-            h = h.max(2).values                    # (B, filters)
-        return self.head(self.dropout(h))         # (B, 1)
+            h = F.relu(self.conv(self.embed(x).transpose(1, 2))).max(2).values
+        return self.head(self.dropout(h))                       # (B, 1)
 
 
 THR_GRID = [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0]
@@ -346,13 +369,22 @@ def _metrics_at(y, z, thr):
     return classification_metrics(y, (z > thr).astype(np.int8))
 
 
-def train_text_cnn(X_tr, X_va, X_te, y_tr, y_va, y_te, emb, cfg, epochs, device, tag):
-    """Entrena una TextCNN (embeddings congelados) y guarda las metricas en json."""
+def train_text_cnn(X_tr, X_va, X_te, y_tr, y_va, y_te, emb, cfg, epochs, device, tag,
+                   trainable_emb=False):
+    """Entrena una TextCNN y guarda las metricas en json (y los pesos en .pt).
+
+    trainable_emb=False: embeddings congelados (solo se aprende la CNN);
+    True: la capa de embeddings tambien se actualiza (fine-tuning de los
+    vectores dentro de la red). Si el json ya existe se devuelve sin entrenar."""
+    out_path = E3DIR / f"deep_{tag}.json"
+    if out_path.exists():
+        return json.loads(out_path.read_text())
+    torch.manual_seed(SEED)
     model = TextCNN(len(emb), EMB_DIM, cfg["filters"], cfg["kernel"],
                     cfg["dropout"], cfg.get("attention", False))
     with torch.no_grad():
         model.embed.weight.copy_(torch.from_numpy(emb))
-    model.embed.weight.requires_grad_(False)
+    model.embed.weight.requires_grad_(trainable_emb)
     model.to(device)
     pos, neg = int(y_tr.sum()), len(y_tr) - int(y_tr.sum())
     lossf = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(neg / max(pos, 1), device=device))
@@ -382,9 +414,42 @@ def train_text_cnn(X_tr, X_va, X_te, y_tr, y_va, y_te, emb, cfg, epochs, device,
             "val_tuned": _metrics_at(y_va, z_va, thr),
             "test_at_val_threshold": _metrics_at(y_te, z_te, thr),
         }
-    res = {"config": cfg, "epochs": epochs, **last}
+    res = {"config": cfg, "epochs": epochs, "trainable_emb": trainable_emb, **last}
     save_json(f"deep_{tag}.json", res)
+    if "grid" not in tag:
+        # pesos para inspeccionar la atencion; con embeddings congelados no se
+        # guarda la matriz de embeddings (230k x 300), que ya esta en emb_*.npz
+        state = {k: v.cpu() for k, v in model.state_dict().items()
+                 if trainable_emb or not k.startswith("embed")}
+        torch.save(state, E3DIR / f"deep_{tag}.pt")
     return res
+
+
+def load_text_cnn(tag, emb, cfg, device="cpu"):
+    """Reconstruye una TextCNN guardada por train_text_cnn."""
+    model = TextCNN(len(emb), EMB_DIM, cfg["filters"], cfg["kernel"],
+                    cfg["dropout"], cfg.get("attention", False))
+    with torch.no_grad():
+        model.embed.weight.copy_(torch.from_numpy(emb))
+    model.load_state_dict(torch.load(E3DIR / f"deep_{tag}.pt", map_location="cpu"),
+                          strict=False)
+    return model.to(device).eval()
+
+
+def cnn_attention_example(model, text, token2ix, device="cpu"):
+    """Pesos de atencion de la CNN D2 sobre una reseña.
+
+    Devuelve (tokens, pesos): el peso de cada ventana de `kernel` tokens se
+    asigna a la palabra con la que empieza la ventana."""
+    toks = TOKEN_RE.findall(text.lower())[:L]
+    ids = np.zeros((1, L), dtype=np.int32)
+    for j, t in enumerate(toks):
+        ids[0, j] = token2ix.get(t, 0)
+    with torch.no_grad():
+        a, _ = model.attention_weights(torch.from_numpy(ids).to(device))
+    a = a[0].cpu().numpy()
+    n = min(len(toks), len(a))
+    return toks[:n], a[:n]
 
 
 def grid_search(X_tr, X_va, X_te, y_tr, y_va, y_te, emb, grid, epochs, device, tag):
