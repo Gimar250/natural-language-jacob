@@ -295,9 +295,16 @@ def attention_examples(tag="ft", n_per_class=2):
         fig.savefig(E4DIR / f"fig_attention_cls_{tag}_{i}.png", dpi=130)
         plt.close(fig)
 
-        # figura 2: matriz completa de la ultima capa
-        fig, ax = plt.subplots(figsize=(7, 6))
+        # figura 2: matriz completa de la ultima capa, con los tokens en los
+        # ejes (fila = token que atiende, columna = token atendido)
+        fig, ax = plt.subplots(figsize=(8, 7))
         im = ax.imshow(att[-1], cmap="magma")
+        ax.set_xticks(range(0, len(tokens), step))
+        ax.set_xticklabels(tokens[::step], rotation=90, fontsize=6)
+        ax.set_yticks(range(0, len(tokens), step))
+        ax.set_yticklabels(tokens[::step], fontsize=6)
+        ax.set_xlabel("token atendido", fontsize=8)
+        ax.set_ylabel("token que atiende", fontsize=8)
         ax.set_title(f"atencion media de cabezas, capa {att.shape[0]} - test {i}",
                      fontsize=9)
         fig.colorbar(im, ax=ax, fraction=0.046)
